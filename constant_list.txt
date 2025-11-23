@@ -1,0 +1,10 @@
+const_1
+const_2
+const_3
+const_10
+const_100
+const_1000
+const_m1
+const_0
+const_pi
+const_e

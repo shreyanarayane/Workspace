@@ -1,0 +1,14 @@
+add
+subtract
+multiply
+divide
+exp
+greater
+table_sum
+table_average
+table_max
+table_min
+table_lookup
+percentage
+ratio
+difference
