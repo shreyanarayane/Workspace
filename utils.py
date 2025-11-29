@@ -1,8 +1,11 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 """
-Utility functions for FiNQA dataset training with weighted CoT loss
-Supports FiNQA JSONL format with instruction, input, output structure
+CORRECTED Utility functions for FiNQA dataset with CoT reasoning in output field
+Properly handles the format where:
+  - "instruction" + "input" = Context/Question (CoT tokens - 70% weight)
+  - "output" = Full reasoning steps (CoT tokens - 70% weight)
+  - "original_output" = Final answer only (Answer tokens - 30% weight)
 """
 
 import json
@@ -51,87 +54,69 @@ def read_jsonl(file_path, log_file):
         return []
 
 
-def extract_table_from_input(input_text):
+def extract_final_answer_from_cot(cot_output):
     """
-    Extract table data from FiNQA input format
-    Returns: (context_text, table_data)
+    Extract the final answer from CoT reasoning output.
+    Looks for patterns like "Final Answer: 37.5%" or just returns last line
     """
-    # Split by "Table:" marker if present
-    if "Table:" in input_text:
-        parts = input_text.split("Table:", 1)
-        context = parts[0].replace("Context (pre_text):", "").replace("Context (post_text):", "").strip()
-        table_text = parts[1].strip()
-        return context, table_text
-    else:
-        # No table, just context
-        context = input_text.replace("Context (pre_text):", "").replace("Context (post_text):", "").strip()
-        return context, ""
-
-
-def identify_cot_tokens_finqa(full_text, answer_text):
-    """
-    Identify CoT vs answer tokens for FiNQA format.
-    In FiNQA, we consider the question+context as CoT (reasoning),
-    and the final answer as the answer section.
+    if not cot_output:
+        return ""
     
-    Args:
-        full_text: Complete text (instruction + input + output)
-        answer_text: The output/answer part
+    # Look for "Final Answer:" pattern
+    if "Final Answer:" in cot_output:
+        final_part = cot_output.split("Final Answer:")[-1].strip()
+        # Take first line after "Final Answer:"
+        final_answer = final_part.split('\n')[0].strip()
+        return final_answer
     
-    Returns:
-        token_types: List of 0 (CoT) or 1 (answer) for approximate positions
-    """
-    # Find where answer starts in the full text
-    answer_start_pos = full_text.find(answer_text)
-    
-    if answer_start_pos == -1:
-        # Answer not found, treat everything as CoT
-        return 0, len(full_text)
-    
-    return answer_start_pos, len(full_text)
+    # Fallback: return last non-empty line
+    lines = [l.strip() for l in cot_output.split('\n') if l.strip()]
+    return lines[-1] if lines else ""
 
 
 def parse_finqa_example(example: Dict[str, Any], tokenizer, op_list, const_list):
     """
-    Parse a single FiNQA example.
+    Parse a single FiNQA example with CoT reasoning.
     
-    FiNQA Format:
+    CORRECTED Format:
     {
         "instruction": "Answer the question using...",
         "input": "Filename: ...\nContext: ...\nTable: ...\nQuestion: ...",
-        "output": "39.9%"
+        "output": "Let me analyze step-by-step:\n\nStep 1: ...\n...\nFinal Answer: 37.5%",
+        "original_output": "37.5%"  // The ground truth final answer
     }
+    
+    For weighted loss:
+    - instruction + input = CoT tokens (70% weight) - these are context/question
+    - output (reasoning steps) = CoT tokens (70% weight) - these are reasoning
+    - original_output (final answer) = Answer tokens (30% weight) - this is the answer
     """
     instruction = example.get('instruction', '')
     input_text = example.get('input', '')
-    output = example.get('output', '')
+    cot_reasoning = example.get('output', '')  # Full CoT reasoning
+    final_answer = example.get('original_output', '')  # Ground truth answer
     
-    # Extract components from input
-    context_text, table_text = extract_table_from_input(input_text)
+    # If original_output is missing, try to extract from output
+    if not final_answer:
+        final_answer = extract_final_answer_from_cot(cot_reasoning)
     
-    # Extract question if present
-    question = ""
-    if "Question:" in input_text:
-        question = input_text.split("Question:")[-1].strip()
+    # Build full training text:
+    # Format: [CLS] Instruction + Input + CoT Reasoning + "Answer: " + Final Answer [SEP]
+    # 
+    # Token type assignment:
+    # - Instruction + Input = 0 (CoT - 70%)
+    # - CoT Reasoning = 0 (CoT - 70%)  
+    # - "Answer: " + Final Answer = 1 (Answer - 30%)
     
-    # Build full text for training
-    # Format: Instruction + Input (context + table + question) + Answer
-    full_text = f"{instruction}\n\n{input_text}\n\nAnswer: {output}"
-    
-    # For CoT weighting: everything before "Answer:" is CoT, the answer itself gets lower weight
-    cot_end_pos, text_end_pos = identify_cot_tokens_finqa(full_text, output)
+    full_text = f"{instruction}\n\n{input_text}\n\nReasoning:\n{cot_reasoning}\n\nAnswer: {final_answer}"
     
     return {
-        'id': example.get('id', f'finqa_{hash(input_text) % 10000}'),
+        'id': example.get('id', f'finqa_{hash(input_text) % 100000}'),
         'text': full_text,
         'instruction': instruction,
         'input': input_text,
-        'output': output,
-        'context': context_text,
-        'table': table_text,
-        'question': question,
-        'cot_end_pos': cot_end_pos,
-        'text_length': text_end_pos
+        'cot_reasoning': cot_reasoning,
+        'final_answer': final_answer,
     }
 
 
@@ -178,74 +163,126 @@ def read_examples(input_path, tokenizer, op_list, const_list, log_file):
 def convert_examples_to_features(examples, tokenizer, option, is_training, 
                                  max_seq_length=512):
     """
-    Convert FiNQA examples to features for model input.
+    CORRECTED: Convert FiNQA examples with CoT to features.
     
-    Returns:
-        List of feature dicts with:
-        - input_ids
-        - input_mask
-        - segment_ids
-        - label (for training)
-        - token_type_ids (0=CoT/reasoning, 1=answer)
-        - filename_id
-        - ind
+    Tokenization strategy:
+    1. Tokenize instruction + input (context/question) -> CoT tokens (0)
+    2. Tokenize CoT reasoning steps -> CoT tokens (0)
+    3. Tokenize "Answer: " + final answer -> Answer tokens (1)
+    
+    This gives 70% weight to context+reasoning, 30% to final answer.
     """
     features = []
     
     for ex_index, example in enumerate(examples):
         try:
-            # Tokenize full text
-            full_text = example['text']
-            tokens = tokenizer.tokenize(full_text)
+            instruction = example['instruction']
+            input_text = example['input']
+            cot_reasoning = example.get('cot_reasoning', '')
+            final_answer = example.get('final_answer', '')
             
-            # Truncate if too long
-            if len(tokens) > max_seq_length - 2:
-                tokens = tokens[:(max_seq_length - 2)]
+            # === CORRECTED: Tokenize parts separately ===
             
-            # Add special tokens
-            tokens = ['[CLS]'] + tokens + ['[SEP]']
+            # Part 1: Instruction + Input (CoT - context/question)
+            context_text = f"{instruction}\n\n{input_text}"
+            context_tokens = tokenizer.tokenize(context_text)
+            
+            # Part 2: CoT Reasoning (CoT - reasoning steps)
+            reasoning_prefix = "\n\nReasoning:\n"
+            reasoning_prefix_tokens = tokenizer.tokenize(reasoning_prefix)
+            cot_tokens = tokenizer.tokenize(cot_reasoning)
+            
+            # Part 3: Final Answer (Answer - the actual prediction)
+            answer_prefix = "\n\nAnswer: "
+            answer_prefix_tokens = tokenizer.tokenize(answer_prefix)
+            answer_tokens = tokenizer.tokenize(final_answer)
+            
+            # Combine all parts
+            # [CLS] + Context + Reasoning_prefix + CoT + Answer_prefix + Answer + [SEP]
+            tokens = (
+                ['[CLS]'] + 
+                context_tokens + 
+                reasoning_prefix_tokens + 
+                cot_tokens + 
+                answer_prefix_tokens + 
+                answer_tokens + 
+                ['[SEP]']
+            )
+            
+            # Calculate token positions for weighting
+            pos = 1  # After [CLS]
+            context_end = pos + len(context_tokens)
+            reasoning_prefix_end = context_end + len(reasoning_prefix_tokens)
+            cot_end = reasoning_prefix_end + len(cot_tokens)
+            answer_prefix_end = cot_end + len(answer_prefix_tokens)
+            answer_end = answer_prefix_end + len(answer_tokens)
+            
+            # Truncate if too long (prioritize keeping the answer)
+            if len(tokens) > max_seq_length:
+                # Keep: [CLS] + truncated_context + answer_part + [SEP]
+                keep_answer = len(answer_prefix_tokens) + len(answer_tokens) + 2  # +2 for [CLS] and [SEP]
+                available_for_context = max_seq_length - keep_answer - 1  # -1 for spacing
+                
+                # Truncate context+reasoning proportionally
+                total_cot_tokens = len(context_tokens) + len(reasoning_prefix_tokens) + len(cot_tokens)
+                if total_cot_tokens > available_for_context:
+                    # Keep proportional amounts
+                    context_keep = int(len(context_tokens) * available_for_context / total_cot_tokens)
+                    cot_keep = available_for_context - context_keep - len(reasoning_prefix_tokens)
+                    
+                    context_tokens = context_tokens[:max(1, context_keep)]
+                    cot_tokens = cot_tokens[:max(1, cot_keep)]
+                
+                tokens = (
+                    ['[CLS]'] + 
+                    context_tokens + 
+                    reasoning_prefix_tokens + 
+                    cot_tokens + 
+                    answer_prefix_tokens + 
+                    answer_tokens + 
+                    ['[SEP]']
+                )
+                
+                # Recalculate positions
+                pos = 1
+                context_end = pos + len(context_tokens)
+                reasoning_prefix_end = context_end + len(reasoning_prefix_tokens)
+                cot_end = reasoning_prefix_end + len(cot_tokens)
+                answer_prefix_end = cot_end + len(answer_prefix_tokens)
+                answer_end = answer_prefix_end + len(answer_tokens)
             
             # Convert to IDs
             input_ids = tokenizer.convert_tokens_to_ids(tokens)
             
-            # Create attention mask
+            # Attention mask
             input_mask = [1] * len(input_ids)
             
             # Segment IDs (all 0 for single sequence)
             segment_ids = [0] * len(input_ids)
             
+            # === CORRECTED: Token type IDs with proper weighting ===
+            token_type_ids = []
+            for i in range(len(tokens)):
+                if i == 0:  # [CLS]
+                    token_type_ids.append(0)  # CoT
+                elif i < answer_prefix_end:  # Context + Reasoning + "Answer: "
+                    token_type_ids.append(0)  # CoT tokens (70% weight)
+                elif i < answer_end:  # Final answer tokens
+                    token_type_ids.append(1)  # Answer tokens (30% weight)
+                else:  # [SEP]
+                    token_type_ids.append(1)  # Answer
+            
             # Padding
             padding_length = max_seq_length - len(input_ids)
-            input_ids += [0] * padding_length
+            input_ids += [tokenizer.pad_token_id or 0] * padding_length
             input_mask += [0] * padding_length
             segment_ids += [0] * padding_length
-            
-            # Token type IDs for weighted loss
-            # Approximate: tokens before answer position are CoT (0), answer tokens are (1)
-            token_type_ids = [0]  # [CLS]
-            
-            # Tokenize to find approximate split point
-            answer_text = example.get('output', '')
-            answer_tokens = tokenizer.tokenize(answer_text)
-            
-            # Estimate where answer starts in token sequence
-            # Everything before answer is CoT (0), answer is (1)
-            answer_start_token = len(tokens) - len(answer_tokens) - 1
-            if answer_start_token < 1:
-                answer_start_token = len(tokens) - 5  # Conservative estimate
-            
-            for i in range(1, len(tokens) - 1):
-                if i < answer_start_token:
-                    token_type_ids.append(0)  # CoT tokens
-                else:
-                    token_type_ids.append(1)  # Answer tokens
-            
-            token_type_ids.append(1)  # [SEP] considered as answer
             token_type_ids += [-1] * padding_length  # Padding ignored
             
-            # Labels for training (next token prediction)
+            # Labels for training (shifted for next-token prediction)
             if is_training:
-                label = input_ids[1:] + [-1]  # Shift left, pad with -1
+                label = input_ids[1:] + [tokenizer.pad_token_id or 0]
+                label = [label[i] if input_mask[i] == 1 else -1 for i in range(len(label))]
             else:
                 label = [-1] * max_seq_length
             
@@ -262,18 +299,31 @@ def convert_examples_to_features(examples, tokenizer, option, is_training,
             
             features.append(feature)
             
+            # Debug: Print first example
+            if ex_index == 0:
+                print("\n=== DEBUG: First Example Tokenization ===")
+                print(f"Total tokens: {len(tokens)}")
+                print(f"Context tokens: 1 to {context_end}")
+                print(f"CoT reasoning tokens: {context_end} to {cot_end}")
+                print(f"Answer tokens: {answer_prefix_end} to {answer_end}")
+                print(f"Token type breakdown:")
+                print(f"  CoT (0): {sum(1 for t in token_type_ids if t == 0)} tokens")
+                print(f"  Answer (1): {sum(1 for t in token_type_ids if t == 1)} tokens")
+                print(f"Sample tokens: {tokens[:20]}...{tokens[-10:]}")
+                print("=" * 50)
+            
         except Exception as e:
             print(f"Error converting example {ex_index}: {str(e)}")
+            import traceback
+            traceback.print_exc()
             continue
     
-    print(f"Converted {len(features)} FiNQA examples to features")
+    print(f"✓ Converted {len(features)} FiNQA examples to features")
     return features
 
 
 class DataLoader:
-    """
-    Custom data loader for batching.
-    """
+    """Custom data loader for batching"""
     def __init__(self, is_training, data, batch_size, shuffle=True):
         self.data = data
         self.batch_size = batch_size
@@ -293,11 +343,9 @@ class DataLoader:
         if self.current_idx >= len(self.data):
             raise StopIteration
         
-        # Get batch indices
         end_idx = min(self.current_idx + self.batch_size, len(self.data))
         batch_indices = self.indices[self.current_idx:end_idx]
         
-        # Gather batch data
         batch = {
             'input_ids': [],
             'input_mask': [],
@@ -324,56 +372,81 @@ class DataLoader:
 
 
 def retrieve_evaluate(all_logits, all_filename_id, all_ind, 
-                     output_file, ground_truth_file, topn=1):
+                     output_file, ground_truth_file, tokenizer, topn=1):
     """
-    Evaluate predictions and compute metrics for FiNQA.
-    
-    Args:
-        all_logits: Model predictions
-        all_filename_id: Example IDs
-        all_ind: Example indices
-        output_file: Where to save predictions
-        ground_truth_file: Original data file
-        topn: Top-N accuracy
-    
-    Returns:
-        String with evaluation results
+    Evaluate predictions with proper decoding for FiNQA.
     """
     # Load ground truth
     ground_truth = read_jsonl(ground_truth_file, "temp_log.txt")
     gt_dict = {i: ex for i, ex in enumerate(ground_truth)}
     
-    # Process predictions
     predictions = []
     correct = 0
     total = 0
     
     for logits, file_id, ind in zip(all_logits, all_filename_id, all_ind):
-        # Get top prediction (simplified - you may need more sophisticated decoding)
-        pred_idx = np.argmax(logits, axis=-1) if len(np.array(logits).shape) > 1 else np.argmax(logits)
-        
-        # Get ground truth
-        if ind in gt_dict:
-            gt_example = gt_dict[ind]
-            gt_answer = gt_example.get('output', '')
+        try:
+            logits_array = np.array(logits)
             
-            predictions.append({
-                'id': file_id,
-                'index': ind,
-                'prediction': str(pred_idx),
-                'ground_truth': gt_answer,
-            })
+            # Get predicted token IDs (greedy decoding)
+            if len(logits_array.shape) == 2:
+                pred_token_ids = np.argmax(logits_array, axis=-1)
+            else:
+                pred_token_ids = logits_array
             
-            total += 1
-            # Simple matching (you may need fuzzy matching for percentages)
-            if str(pred_idx) == str(gt_answer) or gt_answer in str(pred_idx):
-                correct += 1
+            # Decode to text
+            pred_text = tokenizer.decode(pred_token_ids, skip_special_tokens=True)
+            
+            # Extract answer portion (after "Answer:")
+            if "Answer:" in pred_text:
+                pred_answer = pred_text.split("Answer:")[-1].strip()
+            else:
+                pred_answer = pred_text.strip()
+            
+            # Get ground truth
+            if ind in gt_dict:
+                gt_example = gt_dict[ind]
+                # Use original_output if available, else extract from output
+                gt_answer = gt_example.get('original_output', '')
+                if not gt_answer:
+                    gt_answer = extract_final_answer_from_cot(gt_example.get('output', ''))
+                
+                gt_answer = gt_answer.strip()
+                
+                predictions.append({
+                    'id': file_id,
+                    'index': ind,
+                    'prediction': pred_answer,
+                    'ground_truth': gt_answer,
+                })
+                
+                total += 1
+                
+                # Answer matching
+                pred_clean = pred_answer.replace('%', '').replace(',', '').strip()
+                gt_clean = gt_answer.replace('%', '').replace(',', '').strip()
+                
+                # Exact match
+                if pred_clean == gt_clean:
+                    correct += 1
+                else:
+                    # Numeric match with tolerance
+                    try:
+                        pred_num = float(pred_clean)
+                        gt_num = float(gt_clean)
+                        if abs(pred_num - gt_num) < 0.01:
+                            correct += 1
+                    except:
+                        pass
+                        
+        except Exception as e:
+            print(f"Error evaluating example {ind}: {str(e)}")
+            continue
     
     # Save predictions
     with open(output_file, 'w') as f:
         json.dump(predictions, f, indent=2)
     
-    # Compute metrics
     accuracy = (correct / total * 100) if total > 0 else 0
     
     result_str = f"""
